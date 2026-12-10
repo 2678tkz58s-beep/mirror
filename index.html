@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>凹面鏡カメラ</title>
+<style>
+  :root { color-scheme: dark; --accent: #8fd3ff; }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; background: #0c0f13; color: #eef2f6; font-family: system-ui, sans-serif; overflow: hidden; }
+  #app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+  #view { position: relative; flex: 1; min-height: 0; }
+  canvas { display: block; width: 100%; height: 100%; }
+  video { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+  #status { position: absolute; top: max(10px, env(safe-area-inset-top)); left: 12px; right: 12px; text-align: center; pointer-events: none; text-shadow: 0 1px 4px #000; }
+  #state { font-size: 18px; font-weight: 700; }
+  #formula { font-size: 12px; opacity: .85; }
+  #start { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 14px; align-items: center; justify-content: center; padding: 24px; background: #0c0f13; text-align: center; }
+  button { font: inherit; border: 1px solid #3a4450; background: #1b2128; color: inherit; border-radius: 999px; padding: 8px 14px; }
+  #go { background: var(--accent); color: #06131d; border: 0; font-weight: 700; padding: 14px 28px; }
+  button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+  #error { color: #ffb4a8; font-size: 14px; }
+  #panel { padding: 10px 16px max(12px, env(safe-area-inset-bottom)); background: #14181e; display: grid; gap: 8px; }
+  label { display: grid; grid-template-columns: 6.5em 1fr 4.5em; align-items: center; gap: 8px; font-size: 13px; }
+  output { text-align: right; font-variant-numeric: tabular-nums; }
+  input[type=range] { width: 100%; accent-color: var(--accent); height: 28px; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; font-size: 13px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="view">
+    <canvas id="gl"></canvas>
+    <video id="video" playsinline muted autoplay></video>
+    <div id="status"><div id="state"></div><div id="formula"></div></div>
+    <div id="start">
+      <h1>凹面鏡カメラ</h1>
+      <p>内カメの映像を、凹面鏡に映った自分のように表示します。<br>映像は端末の中だけで処理し、送信も保存もしません。</p>
+      <button id="go">カメラを起動</button>
+      <p id="error" role="alert"></p>
+    </div>
+  </div>
+  <div id="panel">
+    <label>顔との距離 a <input id="a" type="range" min="0" max="1000"><output id="aOut"></output></label>
+    <label>焦点距離 f <input id="f" type="range" min="0" max="1000"><output id="fOut"></output></label>
+    <div class="row">
+      <button data-preset="same">等倍で倒立</button>
+      <button data-preset="spoon">スプーン</button>
+      <button data-preset="makeup">拡大鏡</button>
+      <button id="oval" aria-pressed="false">縦横で曲がりを変える</button>
+      <button id="flat" aria-pressed="false">平面鏡と比較</button>
+    </div>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('gl'), video = $('video');
+const gl = canvas.getContext('webgl', { antialias: true });
+
+const A = [2, 100], F = [2, 50];   // スライダーの範囲 (cm)、対数目盛り
+const toVal = (s, [lo, hi]) => lo * Math.pow(hi / lo, s / 1000);
+const toPos = (v, [lo, hi]) => 1000 * Math.log(v / lo) / Math.log(hi / lo);
+let oval = false, flat = false;
+
+const vs = `attribute vec2 p; varying vec2 s; void main(){ s = p; gl_Position = vec4(p, 0., 1.); }`;
+// 画面の各点を鏡面上の1点とし、目からの光線を反射させて顔の面(z=a)と交わる位置の映像を表示する
+const fs = `precision highp float;
+varying vec2 s;
+uniform sampler2D tex;
+uniform float a, aspect, videoAspect, flatMirror;
+uniform vec2 R;               // 横・縦の曲率半径
+void main(){
+  float refR = min(R.x, R.y);
+  vec2 H = 0.35 * refR * vec2(aspect, 1.) / length(vec2(aspect, 1.));  // 鏡の半幅・半高
+  vec2 m = s * H;
+  vec3 n = normalize(vec3(-m / R * (1. - flatMirror), 1.));
+  vec3 d = normalize(vec3(m, -a));
+  vec3 r = reflect(d, n);
+  vec3 bg = vec3(.07, .085, .105);
+  if (r.z <= 0.) { gl_FragColor = vec4(bg, 1.); return; }
+  vec2 q = (m + r.xy * (a / r.z)) / (2. * H);   // 平面鏡なら q == s
+  vec2 k = videoAspect > aspect ? vec2(aspect / videoAspect, 1.) : vec2(1., videoAspect / aspect);
+  vec2 uv = 0.5 - 0.5 * q * k;  // 内カメの生画像は左右が鏡と逆
+  if (uv.x < 0. || uv.x > 1. || uv.y < 0. || uv.y > 1.) { gl_FragColor = vec4(bg, 1.); return; }
+  float shade = 1. - 0.18 * dot(s, s) * (1. - flatMirror);
+  gl_FragColor = vec4(texture2D(tex, uv).rgb * shade, 1.);
+}`;
+
+let u = {};
+function initGL() {
+  const prog = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    gl.attachShader(prog, sh);
+  }
+  gl.linkProgram(prog); gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  const p = gl.getAttribLocation(prog, 'p');
+  gl.enableVertexAttribArray(p);
+  gl.vertexAttribPointer(p, 2, gl.FLOAT, false, 0, 0);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  for (const [k, v] of [[gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE],
+                        [gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR]])
+    gl.texParameteri(gl.TEXTURE_2D, k, v);
+  for (const name of ['a', 'aspect', 'videoAspect', 'flatMirror', 'R']) u[name] = gl.getUniformLocation(prog, name);
+}
+
+function params() { return { a: toVal(+$('a').value, A), f: toVal(+$('f').value, F) }; }
+
+function updateText() {
+  const { a, f } = params();
+  $('aOut').textContent = a.toFixed(1) + 'cm';
+  $('fOut').textContent = f.toFixed(1) + 'cm';
+  const M = 2 * f / (2 * f - a);          // 平面鏡と比べた見かけの倍率
+  let text;
+  if (flat) text = '平面鏡：正立・1.0倍';
+  else if (Math.abs(a - 2 * f) < 0.08 * 2 * f) text = '曲率中心の近く：像が大きく崩れる';
+  else text = (M > 0 ? '正立（上下そのまま）' : '倒立（上下左右が逆）') + '・約' + Math.abs(M).toFixed(Math.abs(M) < 1 ? 2 : 1) + '倍';
+  if (oval && !flat) text += '（横方向）';
+  $('state').textContent = text;
+  $('formula').textContent = '曲率半径 R = 2f = ' + (2 * f).toFixed(1) + 'cm ／ a が R より遠いと倒立';
+}
+
+function draw() {
+  requestAnimationFrame(draw);
+  if (video.readyState < 2 || !video.videoWidth) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; gl.viewport(0, 0, w, h); }
+  const { a, f } = params();
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
+  gl.uniform1f(u.a, a);
+  gl.uniform1f(u.aspect, w / h);
+  gl.uniform1f(u.videoAspect, video.videoWidth / video.videoHeight);
+  gl.uniform1f(u.flatMirror, flat ? 1 : 0);
+  gl.uniform2f(u.R, 2 * f, 2 * f * (oval ? 1.8 : 1));
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+function set(a, f, isOval) {
+  $('a').value = toPos(a, A); $('f').value = toPos(f, F);
+  oval = isOval; flat = false;
+  $('oval').setAttribute('aria-pressed', oval); $('flat').setAttribute('aria-pressed', flat);
+  updateText();
+}
+const presets = { same: [40, 10, false], spoon: [15, 2, true], makeup: [20, 30, false] };
+document.querySelectorAll('[data-preset]').forEach(b => b.onclick = () => set(...presets[b.dataset.preset]));
+$('a').oninput = $('f').oninput = updateText;
+$('oval').onclick = () => { oval = !oval; $('oval').setAttribute('aria-pressed', oval); updateText(); };
+$('flat').onclick = () => { flat = !flat; $('flat').setAttribute('aria-pressed', flat); updateText(); };
+
+$('go').onclick = async () => {
+  $('error').textContent = '';
+  if (!gl) { $('error').textContent = 'このブラウザはWebGLに対応していません。'; return; }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    $('error').textContent = 'カメラを使えません。https:// で始まるURLを Safari か Chrome で開いてください。'; return;
+  }
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    await video.play();
+    $('start').hidden = true; $('start').style.display = 'none';
+  } catch (e) {
+    $('error').textContent = e.name === 'NotAllowedError'
+      ? 'カメラが許可されていません。ブラウザの設定で許可してから、もう一度押してください。'
+      : 'カメラを起動できませんでした（' + e.name + '）。';
+  }
+};
+
+if (gl) { initGL(); draw(); }
+set(...presets.same);
+</script>
+</body>
+</html>
